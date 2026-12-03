@@ -1,0 +1,8 @@
+# QQ 群和游戏聊天共用以下关键词；复制到 config/mcsqbot/keywords.yml，首次启动也会自动生成
+allowGroupAdd: false  # 是否允许通过 QQ 群指令添加和删除关键词，默认关闭
+adminOnly: true       # 群内修改是否仅限群管理员或已绑定管理账号，默认开启
+rules: []             # 关键词规则；按顺序匹配，首个命中只回复一次
+# rules:
+#   - keyword: "菜单"             # 触发词
+#     match: contains             # contains 包含、exact 完全一致、regex 正则
+#     reply: "发送 /help 查看指令"  # 回复内容

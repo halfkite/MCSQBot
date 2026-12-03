@@ -1,0 +1,93 @@
+# MCSQBot 配置文件示例（配置结构版本 v2）；实际运行时位于 config/mcsqbot/config.yml
+configVersion: 2  # 配置文件结构版本，请勿手动改小
+
+server:  # 本服务端实例与多服互联配置
+  id: "server-1"                                 # 实例唯一标识；多服互联时每个实例必须不同
+  name: "Minecraft"                              # 游戏消息转发到 QQ 时的前缀，也显示在管理网页
+  web:                                           # 内置管理网页与 HTTP 回调服务
+    host: "127.0.0.1"                            # 监听地址；仅本机访问请保持 127.0.0.1
+    port: 8777                                   # 监听端口；同机部署多个实例不能重复
+    adminToken: "REPLACE-WITH-RANDOM-ADMIN-TOKEN"  # 网页管理令牌；首次启动自动随机生成
+  cluster:                                       # 多服务端互联设置
+    secret: "REPLACE-WITH-RANDOM-CLUSTER-SECRET"   # 互联共享密钥；参与互联的实例需设为相同值
+    peers: []                                    # 其他实例的网页根地址；单服保持 []
+
+bot:  # 本服务端实例只配置一个 QQ 机器人
+  id: "bot1"                                     # 机器人标识，用于绑定记录与 OneBot 回调路径
+  name: "示例机器人"                              # 机器人显示名称
+  mode: official                                 # 接入方式：official（QQ 官方机器人）或 onebot（自建 OneBot 11）
+  enabled: false                                 # 是否启用机器人；部署时请改为 true
+  connectDelay: 3000ms                           # 服务端启动后首次连接前等待时间（如 3000ms、5s）
+  groups:                                        # 已绑定群列表；可使用 /mcsqbot group bind 录入
+    - id: "123456"                               # 实际群标识：官方群 OpenID 或 OneBot 数字群号
+      qqNumber: "123456"                         # 绑定时录入的数字群 QQ 号
+      name: "主群"                               # QQ 消息进游戏时的前缀；留空显示 QQ
+  official:                                      # QQ 官方机器人凭据（mode 为 official 时使用）
+    appId: "YOUR_APP_ID"                         # QQ 开放平台 AppID
+    appSecret: "YOUR_APP_SECRET"                 # QQ 开放平台 AppSecret
+    reconnectInterval: 5s                        # Gateway 断线后的重连等待间隔
+  onebot:                                        # 自建 OneBot 11 连接配置（mode 为 onebot 时使用）
+    apiUrl: "http://127.0.0.1:3000"              # OneBot HTTP API 根地址
+    accessToken: ""                              # OneBot HTTP API Bearer Token
+    eventSecret: ""                              # 事件上报校验密钥（请求头 X-MCSQBot-Secret）
+    healthCheckInterval: 5s                      # OneBot HTTP API 可用性轮询间隔
+
+relay:  # 消息双向转发与事件播报
+  chat:                                          # 聊天消息转发开关
+    gameToQq: true                               # 转发游戏内玩家聊天到 QQ 群
+    qqToGame: true                               # 转发 QQ 群消息到游戏公屏
+    requireBinding: false                        # 仅已绑定白名单的玩家游戏聊天才转发到 QQ
+  events:                                        # 游戏与机器人状态事件通知
+    achievements: true                           # 转发玩家成就消息
+    deaths: true                                 # 转发玩家死亡消息
+    playerJoin: true                             # 转发真人玩家加入消息
+    playerLeave: true                            # 转发真人玩家退出消息
+    fakePlayerJoin: false                        # 转发假人加入消息
+    fakePlayerLeave: false                       # 转发假人退出消息
+    serverStart: true                            # 开服且机器人连上后通知已绑定群
+    serverStop: true                             # 关服时向游戏玩家与已绑定群发送通知
+    botDisconnect: false                         # 机器人意外断线恢复后在游戏内提示
+  players:                                       # 玩家进退防刷屏与假人识别
+    joinCooldownSeconds: 30                      # 退出后此秒数内重进不再重复播报加入
+    leaveDelaySeconds: 3                         # 真人退出播报延迟秒数；期间重进则取消播报
+    fakeDetection: "auto"                        # 假人识别模式：auto、prefix 或 unbound
+    fakePrefix: "bot_"                           # prefix 模式下用于判定假人的名称前缀
+  filters:                                       # 正则消息过滤规则
+    ignorePatterns:                              # 命中任一正则的聊天消息不转发
+      - "^!!.*"                                  # 忽略以 !! 开头的消息
+      - "^！s$"                                   # 忽略命令消息
+    deathIgnorePatterns: []                      # 死亡消息过滤正则；如 [".*摔死了.*"]
+
+commands:  # QQ 群指令系统
+  prefix: "/"                                    # 群指令前缀，默认 /
+  registerOfficial: false                        # 是否同步官方 QQ 机器人的斜杠指令面板（需 prefix 为 /）
+  requireMention: false                          # 执行群指令前是否必须 @机器人
+  adminOnly: false                               # 限制在线查询等管理向指令；白名单绑定及本人查询/解绑不受限
+  admins: []                                     # 已授权群管理列表；可使用 /mcsqbot admin bind 录入
+  builtin:                                       # 内置群指令开关与别名
+    help:                                        # 图片帮助指令
+      enabled: true                              # 是否启用
+      name: "help"                               # 指令名，默认 help
+    list:                                        # 在线玩家、TPS 和 MSPT 图片查询指令
+      enabled: true                              # 是否启用
+      name: "list"                               # 指令名，默认 list
+    unbind:                                      # 白名单解绑指令；非管理员只能解绑自己的账号
+      enabled: true                              # 是否启用
+      name: "白名单解绑"                         # 指令名，默认 白名单解绑
+    queryBindings:                               # 白名单查询指令；加 全部 可查完整绑定表（需管理员）
+      enabled: true                              # 是否启用
+      name: "白名单查询"                         # 指令名，默认 白名单查询
+  execution:                                     # 群内执行 Minecraft 服务端指令（以控制台权限执行）
+    enabled: false                               # 总开关，默认关闭
+    adminOnly: true                              # 仅群管理员或已绑定管理账号可使用，默认开启
+    presetsEnabled: false                        # 是否启用 /指令 与指令预设管理（保存在 command-presets.yml）
+    allowDirect: false                           # 是否允许直接输入 /指令执行 <Minecraft指令>，默认关闭
+
+whitelist:  # QQ 账号绑定与原版白名单同步
+  enabled: true                                  # 开启后可使用 /白名单绑定 <QQ号> <游戏ID>
+  syncVanilla: true                              # 绑定/解绑时同步执行 whitelist add/remove（需在 server.properties 开启 white-list=true）
+  unbindOnGroupLeave: true                       # 成员退群或被移出时自动解绑（官方机器人需群成员事件权限）
+  maxBindingsPerQq: 2                            # 单个 QQ 成员最多绑定的游戏账号数量
+
+keywords:  # QQ 群与游戏聊天关键词自动回复
+  enabled: false                                 # 总开关；具体规则与群内管理权限保存在同目录 keywords.yml

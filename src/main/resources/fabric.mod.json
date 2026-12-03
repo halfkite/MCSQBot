@@ -1,0 +1,24 @@
+{
+	"schemaVersion": 1,
+	"id": "mcsqbot",
+	"version": "${version}",
+	"name": "MCSQBot",
+	"description": "Minecraft Server QQ Chat Bot — QQ group and Minecraft server chat bridge",
+	"authors": ["halfkite"],
+	"contact": {
+		"homepage": "https://github.com/halfkite/MCSQBot",
+		"sources": "https://github.com/halfkite/MCSQBot",
+		"issues": "https://github.com/halfkite/MCSQBot/issues"
+	},
+	"license": "GPL-3.0-only",
+	"environment": "server",
+	"entrypoints": {
+		"main": ["cn.mcsqbot.McsqBotMod"]
+	},
+	"depends": {
+		"fabricloader": ">=0.19.5",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
