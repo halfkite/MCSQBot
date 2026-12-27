@@ -1,7 +1,8 @@
 import { Rcon } from 'rcon-client'
 import { statSync } from 'node:fs'
 import { open, stat } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { WebSocketServer, type WebSocket as Peer } from 'ws'
+import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { resolve, dirname, basename } from 'node:path'
@@ -19,6 +20,7 @@ export interface Target {
   port: number
   log: string
   enabled?: boolean
+  reverse?: boolean
   reconnect?: boolean
   registerOfficial?: boolean
   relay: boolean
@@ -89,8 +91,9 @@ export function prepareTargets(targets: Target[]) {
       const url = URL.parse(target.url)
       if (!url || !['ws:', 'wss:'].includes(url.protocol) || url.pathname !== '/v1'
           || url.search || url.hash || url.username || url.password) errors.push('桥接地址示例为 ws://127.0.0.1:8778/v1')
+      if (target.reverse && url && (url.protocol!=='ws:' || url.port==='0')) errors.push('反向监听请使用 ws://本机地址:端口/v1')
       if (!target.secret || target.secret.trim().length < 24 || target.secret.length > 512)
-        errors.push('桥接密钥应为游戏端 bot.bridgeSecret，长度为 24–512 个字符')
+        errors.push('桥接密钥应为游戏端 bridge.secret，长度为 24–512 个字符')
     } else if (mode !== 'rcon' || !target.host || !Number.isInteger(target.port)
         || target.port < 1 || target.port > 65535 || !target.secret) errors.push('请检查 RCON 地址、端口和密码')
     return {target, errors}
@@ -104,11 +107,64 @@ export function parseList(text: string): Status {
   return { online: Number(counts[1]), max: Number(counts[2]), players: names.map(name => ({ name })) }
 }
 
+// One listener per local endpoint. Authenticate both peers before sending any bridge data.
+export function listenReverse(links:Connection[], report:(text:string)=>void) {
+  const endpoints=new Map<string,Connection[]>()
+  for(const link of links) {
+    if(link.target.mode!=='bridge'||!link.target.reverse) continue
+    const url=new URL(link.target.url)
+    if(url.hostname==='localhost') url.hostname='127.0.0.1'
+    const group=endpoints.get(url.href)??[]
+    group.push(link)
+    endpoints.set(url.href,group)
+    link.state='等待游戏端反向连接'
+  }
+  const servers:WebSocketServer[]=[]
+  for(const [address,group] of endpoints) {
+    const url=new URL(address)
+    const hub=new WebSocketServer({host:url.hostname.replace(/^\[|\]$/g,''),port:Number(url.port||80),
+      path:'/v1',maxPayload:16*1024*1024,perMessageDeflate:false})
+    servers.push(hub)
+    hub.on('error',()=>{
+      for(const link of group) link.state='反向监听失败，请检查本机地址和端口占用'
+      report('反向桥接监听失败 · '+group.map(c=>c.target.id).join('、'))
+    })
+    hub.on('connection',socket=>{
+      const challenge=randomUUID()
+      const timeout=setTimeout(()=>socket.terminate(),5000)
+      socket.once('close',()=>clearTimeout(timeout))
+      socket.on('error',()=>socket.terminate())
+      socket.once('message',(raw,binary)=>{
+        try {
+          if(binary || !Buffer.isBuffer(raw) || raw.length>1024) return socket.terminate()
+          const {type,id,nonce,proof}=JSON.parse(raw.toString())
+          const link=group.find(c=>c.target.id===id)
+          if(type!=='reverse' || !link || typeof nonce!=='string'|| !/^[a-f0-9-]{36}$/.test(nonce)
+              || typeof proof!=='string'|| !/^[a-f0-9]{64}$/.test(proof)) return socket.close(1008)
+          const sign=(role:string)=>createHmac('sha256',link.target.secret)
+            .update(['mcsqbot-v1',role,id,challenge,nonce].join(':')).digest()
+          if(!timingSafeEqual(sign('mod'),Buffer.from(proof,'hex'))) return socket.close(1008)
+          if(!link.accept(socket)) return socket.close(1008,'busy')
+          clearTimeout(timeout)
+          socket.send(JSON.stringify({type:'accepted',proof:sign('llbot').toString('hex')}))
+        } catch { socket.terminate() }
+      })
+      socket.send(JSON.stringify({type:'challenge',challenge}))
+    })
+  }
+  return ()=>{
+    for(const hub of servers) {
+      for(const client of hub.clients)client.terminate()
+      hub.close()
+    }
+  }
+}
+
 export class Connection {
   status?: Status
   state = '连接中'
   prefix = '/'
-  private ws?: WebSocket
+  private ws?: WebSocket | Peer
   private closed = false
   private attempts = 0
   private retry?: NodeJS.Timeout
@@ -136,13 +192,25 @@ export class Connection {
     }
   }
 
+  accept(ws:Peer) {
+    if (this.closed || !this.target.reverse || this.ws && this.ws.readyState!==WebSocket.CLOSED) return false
+    this.attach(ws)
+    return true
+  }
+
   private connect() {
     if (this.closed) return
-    const ws = this.ws = new WebSocket(this.target.url)
+    if(this.target.reverse) return
+    const ws = new WebSocket(this.target.url)
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', secret: this.target.secret }))
+    this.attach(ws)
+  }
+
+  private attach(ws: WebSocket | Peer) {
+    this.ws = ws
     let authenticated = false
     this.lastUpdate = Date.now()
-    ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', secret: this.target.secret }))
-    ws.onmessage = e => {
+    ws.onmessage = (e:{data:unknown}) => {
       if (this.closed || this.ws !== ws) return
       try {
         if (typeof e.data !== 'string' || e.data.length > 16 * 1024 * 1024) throw new Error()
@@ -181,13 +249,15 @@ export class Connection {
       else if (ws.readyState === WebSocket.OPEN && this.status) ws.send(JSON.stringify({type:'status'}))
     }, 8000)
     ws.onerror = () => this.report('WebSocket 连接异常，请核对地址、端口和服务端状态，建议使用 8778')
-    ws.onclose = e => {
+    ws.onclose = (e:{code:number}) => {
+      if(this.ws!==ws)return
       clearInterval(this.timer)
       this.status = undefined
       for (const finish of this.operations.values()) finish('连接已断开，请重新核对')
       for (const finish of this.configuring.values()) finish('连接已断开，请核对保存结果')
       if (this.closed) return
-      if (e.code !== 4001) this.state = e.code === 1008 ? '鉴权失败或连接被占用' : '等待重连'
+      if(this.target.reverse) {this.state='等待游戏端反向连接';return}
+      if (e.code !== 4001) this.state = e.code === 1008 ? '鉴权失败或连接被占用，请核对 bridge.secret、端口和其他客户端' : '等待重连'
       if (this.target.reconnect === false) {
         if (this.state === '等待重连') this.state = '已断开'
         return

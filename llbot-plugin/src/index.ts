@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { BotPanel } from './panel.js'
-import { Connection, discoveryKey, discoverMcsm, prepareTargets, type Target, type Output, type MenuCard } from './connection.js'
+import { listenReverse, Connection, discoveryKey, discoverMcsm, prepareTargets, type Settings, type Target, type Output, type MenuCard } from './connection.js'
 
 import { readFileSync } from 'node:fs'
 const version=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version
@@ -13,6 +13,7 @@ export interface Config { servers: Target[] }
 export const Config: Schema<Config> = Schema.object({
   servers: Schema.array(Schema.object({
     enabled: Schema.boolean().default(true).description('启用配置'),
+    reverse: Schema.boolean().default(false).description('反向桥接，LLBot 监听共用端口'),
     reconnect: Schema.boolean().default(true).description('桥接自动重连'),
     id: Schema.string().required().description('服务器 ID，与桥接端 server.id 一致'),
     name: Schema.string().required().description('显示名称'),
@@ -163,6 +164,70 @@ export async function handleControl(available:Connection[],current:Connection,in
   return reply(t.name+' · '+result)
 }
 
+// Only game-side settings explicitly listed here can be copied between instances.
+const sharedFields = [
+  'relay.chat.gameToQq','relay.chat.qqToGame','relay.chat.requireBinding','relay.filters.ignorePatterns',
+  'relay.events.achievements','relay.events.deaths','relay.events.playerJoin','relay.events.playerLeave',
+  'relay.events.fakePlayerJoin','relay.events.fakePlayerLeave','relay.events.serverStart','relay.events.serverStop',
+  'relay.events.botDisconnect','relay.players.joinCooldownSeconds','relay.players.leaveDelaySeconds',
+  'relay.players.fakeDetection','relay.players.fakePrefix','relay.filters.deathIgnorePatterns',
+  'commands.prefix','commands.requireMention','commands.registerOfficial',
+  'commands.builtin.help.name','commands.builtin.list.name','commands.builtin.list.enabled','commands.builtin.help.enabled'
+]
+const whitelistFields = ['whitelist.enabled','whitelist.syncVanilla','whitelist.unbindOnGroupLeave',
+  'whitelist.maxBindingsPerQq','commands.builtin.unbind.enabled','commands.builtin.queryBindings.enabled']
+
+async function readRules(link:Connection) {
+  const {document,revision}=await link.manage('keywords.read',{}) as {
+    document:{rules:{keyword:string,match:string,reply:string}[],adminOnly:boolean,allowGroupAdd:boolean}, revision:string
+  }
+  if(!revision || !Array.isArray(document.rules)) throw new Error('关键词规则读取失败')
+  return {revision, rules:document.rules.map(({keyword,match,reply})=>({keyword,match,reply})),
+    adminOnly:document.adminOnly,allowGroupAdd:document.allowGroupAdd}
+}
+
+export async function syncInstances(links:Connection[], body:{
+  source:string, targets:string[], whitelist:boolean, keywords:boolean, revisions?:Record<string,string>
+}) {
+  const source=links.find(c=>c.target.id===body.source && c.target.mode==='bridge')
+  const settings=source?.status?.settings
+  if (!source || !settings || !source.status?.management) throw new Error('来源服离线或未授权配置管理')
+  if (!Array.isArray(body.targets) || !body.targets.length || body.targets.length>links.length ||
+      new Set(body.targets).size!==body.targets.length || body.targets.includes(body.source) ||
+      typeof body.whitelist!=='boolean' || typeof body.keywords!=='boolean')
+    throw new Error('请重新选择目标服和同步范围')
+  const fields=[...sharedFields,...(body.whitelist?whitelistFields:[]),...(body.keywords?['keywords.enabled']:[])]
+  const incoming=body.keywords ? await readRules(source) : undefined
+  const results=await Promise.all(body.targets.map(async id=>{
+    const dest=links.find(c=>c.target.id===id && c.target.mode==='bridge')
+    const base=dest?.status?.settings
+    let partial=''
+    try {
+      if(!dest || !base || !dest.status?.management) throw new Error('目标服离线或未授权配置管理')
+      const changes:Settings={}
+      for(const field of fields) {
+        if(!Object.hasOwn(settings,field) || !Object.hasOwn(base,field)) throw new Error('两端配置项不兼容，请检查 Mod 版本')
+        if(JSON.stringify(settings[field])!==JSON.stringify(base[field])) changes[field]=settings[field]
+      }
+      const current=incoming ? await readRules(dest) : undefined
+      const replace=!!incoming && JSON.stringify(current?.rules)!==JSON.stringify(incoming.rules)
+      const revision=createHash('sha256').update(JSON.stringify([body.source,id,body.whitelist,base,changes,
+        incoming?.revision,current?.revision])).digest('hex')
+      if(body.revisions!==undefined) {
+        if(body.revisions?.[id]!==revision) throw new Error('配置已变化，请重新预览')
+        if(Object.keys(changes).length) {
+          await dest.configure(base,changes)
+          partial='功能设置已保存，'
+        }
+        if(replace && current && incoming) await dest.manage('keywords.save',{revision:current.revision,
+          document:{rules:incoming.rules,adminOnly:current.adminOnly,allowGroupAdd:current.allowGroupAdd}})
+      }
+      return {id,revision,fields:Object.keys(changes),replace,oldCount:current?.rules.length,newCount:incoming?.rules.length}
+    } catch(e) {return {id,error:partial+(e instanceof Error?e.message:'请求失败')}}
+  }))
+  return results
+}
+
 export function apply(ctx: Context, config: Config) {
   const entries = prepareTargets(config.servers)
   let disposed = false
@@ -181,8 +246,11 @@ export function apply(ctx: Context, config: Config) {
   }).catch(() => report('无法打开路由数据库，当前选择只在本次运行有效'))
   const selected = new Map<string, string>()
   const pending = new Map<string, {session:Session, server:string, expires:number}>()
+  const issued = new Map<string,{hash:string,expires:number}>()
+  const codeHash = (code:string) => createHash('sha256').update(code).digest('hex')
   const delivered = new Set<string>()
   const prune = setInterval(() => {
+    for (const [key,item] of issued) if (item.expires <= Date.now()) issued.delete(key)
     for (const [id, item] of pending) if (item.expires < Date.now()) pending.delete(id)
   }, 15000)
   const output = async (t: Target, data: Output) => {
@@ -213,6 +281,7 @@ export function apply(ctx: Context, config: Config) {
       data => output(target, data), line => report(target.id + ' · ' + line))
   }))
   const links = rows.flatMap(row => row.link ? [row.link] : [])
+  const stopListeners=listenReverse(links,report)
   const panels=new Map<string,BotPanel>()
   for (const {target:{sid}} of rows) if (sid.startsWith('qq:') && !panels.has(sid))
     panels.set(sid,new BotPanel(rows.filter(r=>r.target.sid===sid),()=>ctx.bots.get(sid)))
@@ -223,6 +292,7 @@ export function apply(ctx: Context, config: Config) {
     disposed = true
     clearInterval(prune)
     links.forEach(c => c.close())
+    stopListeners()
     pending.clear()
     db?.close()
   })
@@ -236,12 +306,32 @@ export function apply(ctx: Context, config: Config) {
     if (disposed) return false
     const key = groupKey(s)
     const choice = selected.get(key) ?? db?.prepare('SELECT server FROM routes WHERE member=?').get(key)?.server
-    const link = available.find(c => c.target.id === choice) ?? available[0]
-    const t = link.target
-    const [cmd, ...args] = input.trim().split(/\s+/)
+    let link = available.find(c => c.target.id === choice) ?? available[0]
     const say = (text: string) => s.send(h.text(text))
-    const control=await handleControl(available,link,input,explicit,s)
-    if(control) return true
+    const [cmd, ...args] = input.trim().split(/\s+/)
+    const binding = explicit ? cmd : cmd.startsWith(link.prefix) ? cmd.slice(link.prefix.length) : ''
+    if (binding === '绑定群' || binding === '绑定群管理') {
+      const kind = binding==='绑定群' ? 'group' : 'admin'
+      const bridges = available.filter(c=>c.target.mode==='bridge')
+      const usage = '请指定服务器 ID，例如 /mc '+binding+' '+(bridges[0]?.target.id??'server-1')+' '+(kind==='group'?'群号':'QQ号')+' 绑定码'
+      if (args.length!==2 && args.length!==3) { await say('用法：'+usage); return true }
+      const requested = args.length===3 ? args.shift() : undefined
+      const hash = codeHash(args[1])
+      const matchesCode = bridges.filter(c=>{
+        const record=issued.get(c.target.id+':'+kind)
+        return record && record.expires>Date.now() && record.hash===hash
+      })
+      const target=requested ? bridges.find(c=>c.target.id===requested)
+        : matchesCode.length===1 ? matchesCode[0] : bridges.length===1 ? bridges[0]
+        : bridges.find(c=>c.target.id===choice)
+      if (!target || (matchesCode.length && !matchesCode.includes(target))) {
+        await say('请核对绑定码对应的服务器 ID 和本群授权。用法：'+usage)
+        return true
+      }
+      link=target
+      input=(explicit?'':link.prefix)+binding+' '+args.join(' ')
+    } else if (await handleControl(available,link,input,explicit,s)) return true
+    const t = link.target
     const official = s.bot.platform==='qq'
     const menus = official && Array.isArray(link.status?.officialPanel)
     const raw = !explicit && cmd.startsWith('/') ? cmd.slice(1) : ''
@@ -392,6 +482,13 @@ export function apply(ctx: Context, config: Config) {
         return Response.json({success:true,data:await discoverMcsm(body.panelUrl,discoveryKey(config.servers,body.server,body.panelUrl,body.apiKey))},{headers:{'Cache-Control':'no-store'}})
       } catch (e) { return Response.json({success:false,message:e instanceof Error?e.message:'MCSManager 请求失败'}) }
     }
+    if (request.method==='POST' && path.endsWith('/sync-instances')) {
+      if (request.headers.get('content-type')?.split(';')[0]!=='application/json') return new Response(null,{status:415})
+      try {
+        const data=await syncInstances(links,await request.json())
+        return Response.json({success:true,data},{headers:{'Cache-Control':'no-store'}})
+      } catch(e) {return Response.json({success:false,message:e instanceof Error?e.message:'同步失败'})}
+    }
     if (request.method==='POST' && path.endsWith('/sync-panel')) {
       if (request.headers.get('content-type')?.split(';')[0]!=='application/json') return new Response(null,{status:415})
       const body = await request.json()
@@ -411,6 +508,12 @@ export function apply(ctx: Context, config: Config) {
           if(typeof body.action!=='string'|| !/^(group\.(issue|cancel)|admin\.(issue|cancel|list|remove)|keywords\.(read|save|test))$/.test(body.action))
             return Response.json({success:false,message:'不支持该操作'})
           const data=await link.manage(body.action,body.params??{})
+          const [kind,verb]=body.action.split('.')
+          const key=link.target.id+':'+kind
+          if (verb==='cancel') issued.delete(key)
+          if (verb==='issue' && data && typeof data==='object' && 'code' in data && typeof data.code==='string'
+              && 'ttl' in data && typeof data.ttl==='number')
+            issued.set(key,{hash:codeHash(data.code),expires:Date.now()+data.ttl})
           return Response.json({success:true,data},{headers:{'Cache-Control':'no-store'}})
         }
         if (path.endsWith('/check')) await link.check()

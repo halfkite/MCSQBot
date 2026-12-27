@@ -144,7 +144,7 @@ const plugin: WebUIPlugin = ctx => {
     const [busy,setBusy]=useState(false)
     const [note,setNote]=useState('')
     const remaining=Math.max(0,Math.ceil((expiry-now)/1000))
-    const command=(admin?'/mc 绑定群管理 ':'/mc 绑定群 ')+(number||(admin?'<QQ号>':'<群号>'))+' '
+    const command=(admin?'/mc 绑定群管理 ':'/mc 绑定群 ')+server+' '+(number||(admin?'<QQ号>':'<群号>'))+' '
     useEffect(()=>{
       if (!code) return
       const timer=setInterval(()=>{
@@ -252,6 +252,55 @@ const plugin: WebUIPlugin = ctx => {
       </>}
       {note&&<pre className="code" role="status">{note}</pre>}
     </fieldset>
+  }
+  type SyncRow={id:string,revision?:string,error?:string,fields?:string[],replace?:boolean,oldCount?:number,newCount?:number}
+  function SyncPanel({source,servers,lock,refresh}:{source:Server,servers:Server[],lock:(b:boolean)=>void,refresh:()=>void}) {
+    const [ids,setIds]=useState<string[]>([])
+    const [whitelist,setWhitelist]=useState(false)
+    const [keywords,setKeywords]=useState(false)
+    const [preview,setPreview]=useState<SyncRow[]>()
+    const [done,setDone]=useState(false)
+    const [note,setNote]=useState('')
+    const targets=servers.filter(t=>t.mode==='bridge'&&t.id!==source.id)
+    const labels=Object.assign({},...Object.values(modules))
+    function reset(){setPreview(undefined);setDone(false);setNote('')}
+    async function run(apply:boolean){
+      lock(true);setNote(apply?'正在同步…':'正在读取配置…')
+      try{
+        const revisions=apply?Object.fromEntries(preview!.map(r=>[r.id,r.revision])):undefined
+        const response=await ctx.fetch('/api/mcsqbot/sync-instances',{method:'POST',cache:'no-store',
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({source:source.id,targets:ids,whitelist,keywords,revisions})})
+        const result=await response.json()
+        if(!result.success) throw new Error(result.message)
+        setPreview(result.data);setDone(apply)
+        setNote(apply?'同步结束，请查看各服结果。':'请确认下列变更后再写入目标服。')
+      }catch(e){setPreview(undefined);setNote(e instanceof Error?e.message:'请求失败，请重新预览')}
+      finally{lock(false);if(apply)refresh()}
+    }
+    return <section className="block">
+      <h3>从 {source.name}（{source.id}）同步到其他服</h3>
+      <p>复制消息互通、事件通知和普通指令。保留各服身份、密钥、连接、启动、群、管理员和权限设置。</p>
+      <div className="form">{targets.map(t=>{
+        const ready=t.status?.management&&t.status.settings
+        return <label className="toggle" key={t.id}><input type="checkbox" checked={ids.includes(t.id)}
+          disabled={!ready&&!ids.includes(t.id)} onChange={e=>{reset();setIds(e.target.checked?[...ids,t.id]:ids.filter(id=>id!==t.id))}}/>
+          {t.name} · {t.id}{!ready?'（离线或未授权）':''}</label>
+      })}</div>
+      {!targets.length&&<p className="notice">请先添加其他桥接服务器。</p>}
+      <div className="form">
+        <label className="toggle"><input type="checkbox" checked={whitelist} onChange={e=>{reset();setWhitelist(e.target.checked)}}/>白名单设置及查询、解绑开关（保留玩家绑定）</label>
+        <label className="toggle"><input type="checkbox" checked={keywords} onChange={e=>{reset();setKeywords(e.target.checked)}}/>关键词回复开关及规则（替换目标规则，保留编辑权限）</label>
+      </div>
+      {preview?.map(r=><div className="notice" key={r.id}><strong>{r.id} · {r.error?'未完成':done?'已核对':'预览'}</strong>
+        {r.error?<p>{r.error}</p>:<>
+          <p>{r.fields?.length?(done?'已更新':'将更新')+r.fields.length+' 项 · '+r.fields.map(f=>labels[f]||f).join('、'):'功能设置一致'}</p>
+          {keywords&&<p>关键词规则 {r.oldCount} → {r.newCount} 条{r.replace?(done?'（已替换）':'（将覆盖）'):'（一致）'}</p>}
+        </>}</div>)}
+      <p role="status">{note}</p>
+      <div className="actions"><button className="primary" disabled={!ids.length} onClick={()=>void run(false)}>预览变更</button>
+        {preview&&!done&&!preview.some(r=>r.error)&&preview.some(r=>r.replace||r.fields?.length)&&
+          <button className="primary" onClick={()=>void run(true)}>确认同步到 {ids.length} 个实例</button>}</div>
+    </section>
   }
   function DashboardPage() {
     const config = usePluginConfig<{servers:Target[]}>()
@@ -440,7 +489,7 @@ const plugin: WebUIPlugin = ctx => {
       const logs=data?.history.filter(line=>line.includes(" "+t.id+" · "))??[]
       const stat=s?.status
       const values=base??stat?.settings
-      const tabs=['基础配置','机器人','启动管理',...(t.mode==='bridge'?Object.keys(modules):[]),'统计','日志']
+      const tabs=['基础配置','机器人','启动管理',...(t.mode==='bridge'?['实例同步',...Object.keys(modules)]:[]),'统计','日志']
       const local=tab==='基础配置'||tab==='机器人'||tab==='启动管理'
       const isRemote=Object.hasOwn(modules,tab)
       const changed=base && JSON.stringify(base)!==JSON.stringify(stat?.settings)
@@ -451,10 +500,14 @@ const plugin: WebUIPlugin = ctx => {
           {field('配置名称','name')}{field('服务器 ID · 与游戏端一致','id')}
           <label>连接方式<select value={t.mode} onChange={e=>change({mode:e.target.value as Target['mode']})}>
             <option value="bridge">WebSocket 桥接</option><option value="rcon">RCON 直连</option></select></label>
-          {t.mode==='bridge'?field('桥接地址','url'):<>{field('RCON 主机','host')}{field('RCON 端口','port')}{field('本机 latest.log 路径','log')}</>}
+          {t.mode==='bridge'?<>
+            {field(t.reverse?'LLBot 监听地址 · 多服可共用':'桥接地址','url')}
+            <label className="toggle"><input type="checkbox" checked={!!t.reverse} onChange={e=>change({reverse:e.target.checked})}/>反向桥接 · 共用端口</label>
+            {t.reverse&&<p className="muted">各服设置 bridge.reverse 为 true，使用同一个 LLBot 地址和端口。服务器 ID 各不相同，每个服填写对应密钥。由 Mod 自动重连。</p>}
+          </>:<>{field('RCON 主机','host')}{field('RCON 端口','port')}{field('本机 latest.log 路径','log')}</>}
           <label>{t.mode==='bridge'?'桥接密钥':'RCON 密码'} <input type="password" autoComplete="new-password" value={secret}
             placeholder={t.secret?'已设置，留空保留':'请输入'} onChange={e=>setSecret(e.target.value)}/></label>
-          {toggle('启用此配置','enabled')}{t.mode==='bridge'&&toggle('自动重连','reconnect')}
+          {toggle('启用此配置','enabled')}{t.mode==='bridge'&&!t.reverse&&toggle('自动重连','reconnect')}
         </div>}
         {tab==='启动管理' && <div><section className="launch"><h3>快捷启动关闭指令</h3>
             <label className="toggle"><input type="checkbox" checked={Boolean(t.launch?.enabled)}
@@ -517,6 +570,9 @@ const plugin: WebUIPlugin = ctx => {
           </div>}
           {s&&<p>{s.botConnected?'账号已加载':'账号未加载'} · {s.relay?'转发已开启':'仅指令'}</p>}
         </>}
+        {tab==='实例同步' && (pending?<p className="notice">请先保存或取消当前修改。</p>:
+          s&&data&&stat?.management&&stat.settings?<SyncPanel source={s} servers={data.servers} lock={setBusy} refresh={()=>setTick(v=>v+1)}/>:
+          <p className="notice">请先保存来源服连接，并确保桥接在线且已授权配置管理。</p>)}
         {s && stat?.management && tab==='绑定管理' && <>
           <Codes server={s.id} kind="group"/>
           {stat.manageAdmins?<Codes server={s.id} kind="admin"/>:<p className="notice">管理员绑定需在游戏端单独开启「允许桥接客户端管理管理员及绑定码」。</p>}
@@ -578,11 +634,11 @@ const plugin: WebUIPlugin = ctx => {
         const stat=s?.status
         const players=stat?.players??[]
         const showAll=expanded===i
-        return <article key={i+':'+t.id}>
+        return <article key={active&&adding?'new-server':i+':'+t.id}>
           <button className="head" aria-expanded={active} onClick={()=>select(active?-1:i)}>
             <span className="row"><span className="title">{(active?draft?.name:t.name)||'新配置'}{active&&pending?' · 未保存':''}</span>
               <span><span className={'pill '+(stat?'ok':'')}>● {s?.state??(active&&adding?'草稿':'待连接')}</span>　{active?'⌃':'⌄'}</span></span>
-            <span className="muted">{t.id||'待填写 ID'} · {t.mode==='bridge'?'WebSocket 桥接':'RCON 直连'}</span>
+            <span className="muted">{t.id||'待填写 ID'} · {t.mode==='bridge'?(t.reverse?'反向桥接':'WebSocket 桥接'):'RCON 直连'}</span>
             <span className="facts"><span>TPS　{stat?.tps?.toFixed(1)??'—'}</span><span>MSPT　{stat?.mspt?.toFixed(2)??'—'}</span>
               <span>在线　{stat?stat.online+' / '+stat.max:'—'}</span>{stat?.fake!=null&&<span>假人　{stat.fake}</span>}</span>
           </button>

@@ -16,6 +16,8 @@ files['package.json'] = Buffer.from(JSON.stringify(manifest, null, 2) + '\n')
 include('README.md')
 include('LICENSE', '../LICENSE')
 for (const file of [pkg.main, 'dist/connection.js', 'dist/panel.js', pkg.llbot.webui]) include(file)
+for (const file of ['package.json','LICENSE','index.js','wrapper.mjs','browser.js',...readdirSync('node_modules/ws/lib').map(f=>'lib/'+f)])
+  include('node_modules/ws/'+file)
 include('node_modules/rcon-client/package.json')
 for (const name of readdirSync('node_modules/rcon-client/lib')) {
   if (name.endsWith('.js')) include('node_modules/rcon-client/lib/' + name)
@@ -26,7 +28,7 @@ const output = pkg.name + '-' + pkg.version + '.zip'
 writeFileSync(output, zipSync(files, { level: 9 }))
 const entries = unzipSync(readFileSync(output))
 const installed = JSON.parse(Buffer.from(entries['package.json']).toString('utf8'))
-for (const path of [installed.main, installed.llbot.webui, 'dist/panel.js', 'node_modules/rcon-client/lib/index.js']) {
+for (const path of [installed.main, installed.llbot.webui, 'node_modules/ws/wrapper.mjs', 'dist/panel.js', 'node_modules/rcon-client/lib/index.js']) {
   assert.ok(entries[path]?.length, 'Missing runtime file: ' + path)
 }
 assert.ok(!Object.keys(entries).some(p => p.startsWith('package/') || /\.(tgz|zip|tar|gz)$/i.test(p)))
